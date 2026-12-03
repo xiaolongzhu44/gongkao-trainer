@@ -1,0 +1,198 @@
+name: Build and Release Windows EXE
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: false
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          $env:PYTHONIOENCODING = "utf-8"
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Run unit and contract tests
+        run: |
+          $env:PYTHONIOENCODING = "utf-8"
+          python -m unittest discover -s tests -v
+
+      - name: Build standalone Windows EXE
+        run: |
+          $env:PYTHONIOENCODING = "utf-8"
+          python build_exe.py
+
+      - name: Smoke-test built EXE and prepare release asset
+        id: package
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $OutputEncoding = [System.Text.Encoding]::UTF8
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $env:PYTHONIOENCODING = "utf-8"
+
+          $tag = "v1.0.0"
+          if ($env:EVENT_NAME -eq "workflow_dispatch" -and $env:INPUT_TAG) {
+            $tag = $env:INPUT_TAG
+          } elseif ($env:REF_TYPE -eq "tag" -and $env:REF_NAME) {
+            $tag = $env:REF_NAME
+          }
+
+          $builtExe = Join-Path "dist" "公考基本功刷题助手.exe"
+          if (-not (Test-Path -LiteralPath $builtExe)) {
+            $fallback = Get-ChildItem -Path "dist" -Filter "*.exe" | Select-Object -First 1
+            if (-not $fallback) {
+              throw "No built .exe found in dist/"
+            }
+            $builtExe = $fallback.FullName
+          }
+
+          Write-Host "Running smoke test on: $builtExe"
+          $proc = Start-Process -FilePath $builtExe -ArgumentList "--smoke-test" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "EXE smoke test failed with exit code $($proc.ExitCode)"
+          }
+
+          $assetName = "GongKaoMaster-$tag-win64.exe"
+          $assetPath = Join-Path "dist" $assetName
+          Copy-Item -LiteralPath $builtExe -Destination $assetPath -Force
+
+          $fileInfo = Get-Item -LiteralPath $assetPath
+          if ($fileInfo.Length -lt 1048576) {
+            throw "Built executable is unexpectedly small: $($fileInfo.Length) bytes"
+          }
+
+          $hash = (Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash
+          $sizeMb = [math]::Round($fileInfo.Length / 1MB, 2)
+
+          Write-Host "Release tag : $tag"
+          Write-Host "Asset path  : $assetPath"
+          Write-Host "Size        : $sizeMb MB ($($fileInfo.Length) bytes)"
+          Write-Host "SHA256      : $hash"
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "asset_name=$assetName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "asset_path=$assetPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "size_mb=$sizeMb" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "size_bytes=$($fileInfo.Length)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.package.outputs.tag }}
+          ASSET_NAME: ${{ steps.package.outputs.asset_name }}
+          ASSET_PATH: ${{ steps.package.outputs.asset_path }}
+          ASSET_SHA256: ${{ steps.package.outputs.sha256 }}
+          ASSET_SIZE_MB: ${{ steps.package.outputs.size_mb }}
+          ASSET_SIZE_BYTES: ${{ steps.package.outputs.size_bytes }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $OutputEncoding = [System.Text.Encoding]::UTF8
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $env:PYTHONIOENCODING = "utf-8"
+
+          $tag = $env:RELEASE_TAG
+          $assetName = $env:ASSET_NAME
+          $assetPath = $env:ASSET_PATH
+          $sha256 = $env:ASSET_SHA256
+          $sizeMb = $env:ASSET_SIZE_MB
+          $sizeBytes = $env:ASSET_SIZE_BYTES
+          $releaseTitle = "公考基本功刷题助手 $tag"
+          $assetSpec = "${assetPath}#公考基本功刷题助手-${tag}-win64.exe"
+
+          $notesTemplate = @'
+          ## 公考基本功刷题助手 __TAG__（Windows 离线独立版）
+
+          一款面向公务员考试（国考 / 省考）的行测与申论基本功及方法论离线刷题桌面程序，双击 `.exe` 即可运行，无需安装 Python，无需联网。
+
+          ### 本版亮点
+          - **五大基本功训练营**：百化分速记、截位直除、增长量/基期速算、高频成语辨析、逻辑翻译规则
+          - **行测 6 大模块 76 题**：涵盖资料分析（左右分屏材料阅读）、图形推理（内置矢量 SVG 图形）、逻辑/定义/类比、言语理解、数量关系、常识判断
+          - **错题诊断与四段式方法论**：自动统计模块正确率与薄弱点，每题配备「题型识别 → 核心技巧 → 易错陷阱 → 同类举一反三」完整解析
+          - **10 篇申论高分范文精读**：支持段落结构拆解、批注与规范词背诵
+          - **本地数据持久化**：学习记录、错题本、收藏夹保存在 `%APPDATA%\GongKaoMaster\study.db`
+
+          ### 下载与校验信息
+          - **文件名**：`__ASSET_NAME__`（Windows 10/11 64 位单文件可执行程序）
+          - **文件大小**：__SIZE_MB__ MB（__SIZE_BYTES__ 字节）
+          - **SHA256**：`__SHA256__`
+
+          ### 使用说明
+          1. 下载下方 `__ASSET_NAME__` 后直接双击运行。
+          2. 首次运行若弹出 Windows Defender SmartScreen 提示，点击「更多信息」→「仍要运行」即可。
+          '@
+
+          $notes = $notesTemplate.
+            Replace("__TAG__", $tag).
+            Replace("__ASSET_NAME__", $assetName).
+            Replace("__SIZE_MB__", $sizeMb).
+            Replace("__SIZE_BYTES__", $sizeBytes).
+            Replace("__SHA256__", $sha256)
+
+          $notesFile = "release_notes.md"
+          Set-Content -LiteralPath $notesFile -Value $notes -Encoding utf8
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          gh release view $tag --json tagName *> $null
+          $viewExit = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
+
+          if ($viewExit -eq 0) {
+            Write-Host "Release $tag already exists; uploading asset with --clobber and updating notes..."
+            gh release upload $tag $assetSpec --clobber
+            if ($LASTEXITCODE -ne 0) {
+              throw "gh release upload failed with exit code $LASTEXITCODE"
+            }
+            gh release edit $tag --title $releaseTitle --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) {
+              throw "gh release edit failed with exit code $LASTEXITCODE"
+            }
+          } else {
+            Write-Host "Creating new Release $tag..."
+            gh release create $tag $assetSpec --target $env:COMMIT_SHA --title $releaseTitle --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) {
+              throw "gh release create failed with exit code $LASTEXITCODE"
+            }
+          }
+
+          gh release view $tag
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release view verification failed with exit code $LASTEXITCODE"
+          }

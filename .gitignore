@@ -1,0 +1,25 @@
+# Python byte-compiled / caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PyInstaller build artifacts (publish .exe via GitHub Releases, not git history)
+build/
+dist/
+*.spec
+
+# Local databases & runtime logs
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Virtual environments & test caches
+.venv/
+venv/
+env/
+.pytest_cache/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
